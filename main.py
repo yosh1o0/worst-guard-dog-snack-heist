@@ -1,63 +1,220 @@
 #!/usr/bin/env python3
 """Wordless cartoon: a proud guard dog helps a raccoon raid the cookie jar.
 
-Drawn from scratch with Pillow shapes only -- no text anywhere in the frame.
-Writes a 1024x1024 PNG to $ENTRY_OUTPUT_DIR/entry.png (default /output).
+Drawn from scratch with pure-standard-library shapes only (math/os/struct/
+zlib) -- no third-party imaging library, no text anywhere in the frame.
+Writes a 1024x1024 PNG to $MAKEFUN_OUTPUT_DIR, else $ENTRY_OUTPUT_DIR,
+else /output, as entry.png.
 """
 import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
-
-S = 2  # supersample, then shrink for smooth edges
+S = 2  # supersample, then box-downsample for smooth edges
 W = 1024 * S
 INK = (43, 32, 38)
 
 
-def sc(box):
-    return [v * S for v in box]
+class Canvas:
+    """Minimal RGB raster canvas: scanline span fills on a bytearray."""
+
+    def __init__(self, width, height, bg):
+        self.w = width
+        self.h = height
+        self.buf = bytearray(bytes(bg) * (width * height))
+        self._color_bytes = {}
+
+    def _cb(self, color):
+        cb = self._color_bytes.get(color)
+        if cb is None:
+            cb = bytes(color)
+            self._color_bytes[color] = cb
+        return cb
+
+    def hspan(self, y, x0, x1, color):
+        if y < 0 or y >= self.h:
+            return
+        if x0 > x1:
+            x0, x1 = x1, x0
+        x0 = max(0, int(math.floor(x0)))
+        x1 = min(self.w - 1, int(math.ceil(x1)) - 1)
+        if x1 < x0:
+            return
+        off = (y * self.w + x0) * 3
+        self.buf[off:off + (x1 - x0 + 1) * 3] = self._cb(color) * (x1 - x0 + 1)
+
+    def rect_fill(self, box, color):
+        x0, y0, x1, y1 = box
+        for y in range(max(0, int(math.floor(y0))),
+                       min(self.h, int(math.ceil(y1)))):
+            self.hspan(y, x0, x1, color)
+
+    def ellipse_fill(self, box, color):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        if rx <= 0 or ry <= 0:
+            return
+        for y in range(max(0, int(math.floor(y0))),
+                       min(self.h, int(math.ceil(y1)))):
+            t = (y + 0.5 - cy) / ry
+            if -1.0 < t < 1.0:
+                dx = rx * math.sqrt(1.0 - t * t)
+                self.hspan(y, cx - dx, cx + dx, color)
+
+    def rrect_fill(self, box, rad, color):
+        x0, y0, x1, y1 = box
+        rad = max(0.0, min(rad, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+        self.rect_fill((x0 + rad, y0, x1 - rad, y1), color)
+        self.rect_fill((x0, y0 + rad, x1, y1 - rad), color)
+        d = 2 * rad
+        for cx0, cy0 in ((x0, y0), (x1 - d, y0), (x0, y1 - d), (x1 - d, y1 - d)):
+            self.ellipse_fill((cx0, cy0, cx0 + d, cy0 + d), color)
+
+    def poly_fill(self, seq, color):
+        ys = [p[1] for p in seq]
+        edges = list(zip(seq, seq[1:] + seq[:1]))
+        for y in range(max(0, int(math.floor(min(ys)))),
+                       min(self.h, int(math.ceil(max(ys))))):
+            yc = y + 0.5
+            xs = []
+            for (ax, ay), (bx, by) in edges:
+                if (ay <= yc < by) or (by <= yc < ay):
+                    xs.append(ax + (yc - ay) * (bx - ax) / (by - ay))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.hspan(y, xs[i], xs[i + 1], color)
+
+    def circle_fill(self, cx, cy, r, color):
+        self.ellipse_fill((cx - r, cy - r, cx + r, cy + r), color)
+
+    def thick_line(self, seq, color, width):
+        r = width / 2.0
+        for (ax, ay), (bx, by) in zip(seq, seq[1:]):
+            dx, dy = bx - ax, by - ay
+            length = math.hypot(dx, dy)
+            if length == 0:
+                continue
+            nx, ny = -dy / length * r, dx / length * r
+            self.poly_fill([(ax + nx, ay + ny), (bx + nx, by + ny),
+                            (bx - nx, by - ny), (ax - nx, ay - ny)], color)
+        for x, y in seq:  # round caps and joints
+            self.circle_fill(x, y, r, color)
+
+    def arc_stroke(self, box, a0, a1, color, width):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        sweep = (a1 - a0) % 360.0
+        if sweep == 0:
+            sweep = 360.0
+        # Stamp filled circles along the arc, stepping well under the
+        # stroke width so the stroke has no gaps or scallops.
+        step_px = max(1.0, width / 4.0)
+        steps = max(8, int(math.radians(sweep) * max(rx, ry) / step_px) + 1)
+        for i in range(steps + 1):
+            ang = math.radians(a0 + sweep * i / steps)
+            self.circle_fill(cx + rx * math.cos(ang),
+                             cy + ry * math.sin(ang), width / 2.0, color)
+
+    def pie_fill(self, box, a0, a1, color):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        sweep = (a1 - a0) % 360.0
+        if sweep == 0:
+            sweep = 360.0
+        steps = max(12, int(sweep / 3.0) + 1)
+        seq = [(cx, cy)]
+        for i in range(steps + 1):
+            ang = math.radians(a0 + sweep * i / steps)
+            seq.append((cx + rx * math.cos(ang), cy + ry * math.sin(ang)))
+        self.poly_fill(seq, color)
 
 
-def pts(seq):
-    return [(x * S, y * S) for x, y in seq]
+def _inset(box, w):
+    return (box[0] + w, box[1] + w, box[2] - w, box[3] - w)
 
 
 class Pen:
-    def __init__(self, draw):
-        self.d = draw
+    """Scene-facing pen in 1024-space; scales onto the supersampled canvas.
+
+    Outlines are drawn as a full shape in the outline colour with the fill
+    shape inset by the stroke width on top, matching the cartoon look.
+    """
+
+    def __init__(self, canvas):
+        self.c = canvas
+
+    @staticmethod
+    def _box(box):
+        return tuple(v * S for v in box)
+
+    @staticmethod
+    def _seq(seq):
+        return [(x * S, y * S) for x, y in seq]
+
+    @staticmethod
+    def _inner(box, width):
+        """Fill box inset by the stroke, or None if the stroke swallows
+        the whole shape (an inverted box must never be filled)."""
+        inner = _inset(box, width * S)
+        return inner if inner[2] > inner[0] and inner[3] > inner[1] else None
 
     def ell(self, box, fill, outline=INK, width=6):
-        self.d.ellipse(sc(box), fill=fill, outline=outline, width=width * S)
+        b = self._box(box)
+        if outline:
+            self.c.ellipse_fill(b, outline)
+            inner = self._inner(b, width)
+            if inner:
+                self.c.ellipse_fill(inner, fill)
+        else:
+            self.c.ellipse_fill(b, fill)
 
     def circ(self, cx, cy, r, fill, outline=INK, width=6):
         self.ell((cx - r, cy - r, cx + r, cy + r), fill, outline, width)
 
     def rrect(self, box, rad, fill, outline=INK, width=6):
-        self.d.rounded_rectangle(sc(box), radius=rad * S, fill=fill,
-                                 outline=outline, width=width * S)
+        b = self._box(box)
+        if outline:
+            self.c.rrect_fill(b, rad * S, outline)
+            inner = self._inner(b, width)
+            if inner:
+                self.c.rrect_fill(inner, max(0, rad - width) * S, fill)
+        else:
+            self.c.rrect_fill(b, rad * S, fill)
 
     def rect(self, box, fill, outline=None, width=6):
-        self.d.rectangle(sc(box), fill=fill, outline=outline,
-                         width=width * S if outline else 1)
+        b = self._box(box)
+        if outline:
+            self.c.rect_fill(b, outline)
+            inner = self._inner(b, width)
+            if inner:
+                self.c.rect_fill(inner, fill)
+        else:
+            self.c.rect_fill(b, fill)
 
     def poly(self, seq, fill, outline=INK, width=6):
-        self.d.polygon(pts(seq), fill=fill)
+        self.c.poly_fill(self._seq(seq), fill)
         if outline:
-            self.d.line(pts(seq + [seq[0]]), fill=outline, width=width * S,
-                        joint="curve")
+            self.line(list(seq) + [seq[0]], outline, width)
 
     def line(self, seq, fill, width=8):
-        self.d.line(pts(seq), fill=fill, width=width * S, joint="curve")
-        for x, y in (seq[0], seq[-1]):
-            r = width / 2
-            self.d.ellipse(sc((x - r, y - r, x + r, y + r)), fill=fill)
+        self.c.thick_line(self._seq(seq), fill, width * S)
 
     def arc(self, box, a0, a1, fill, width=7):
-        self.d.arc(sc(box), a0, a1, fill=fill, width=width * S)
+        self.c.arc_stroke(self._box(box), a0, a1, fill, width * S)
 
     def pie(self, box, a0, a1, fill, outline=INK, width=6):
-        self.d.pieslice(sc(box), a0, a1, fill=fill, outline=outline,
-                        width=width * S)
+        b = self._box(box)
+        if outline:
+            self.c.pie_fill(b, a0, a1, outline)
+            inner = self._inner(b, width)
+            if inner:
+                self.c.pie_fill(inner, a0, a1, fill)
+        else:
+            self.c.pie_fill(b, a0, a1, fill)
 
 
 def heart(pen, cx, cy, size, fill=(238, 84, 110)):
@@ -283,19 +440,73 @@ def foreground(p):
     heart(p, 634, 126, 15, (246, 130, 160))
 
 
+def downsample(canvas):
+    """Box-downsample the 2x canvas to 1024x1024 RGB bytes.
+
+    Each source row is treated as one big integer so bytewise averaging of
+    pixel pairs happens in C-speed bigint ops instead of a per-pixel loop:
+    ((a>>1)&0x7f..) + ((b>>1)&0x7f..) + ((a|b)&0x01..) is round((a+b)/2)
+    per byte with no carries between bytes (the | term rounds halves up
+    instead of biasing edges dark the way a plain floor average would).
+    Masks keep only the first pixel of each horizontal pair; channels are
+    then de-interleaved with stride slices and re-interleaved by slice
+    assignment.
+    """
+    row_len = canvas.w * 3
+    pairs = canvas.w // 2
+    mask_ff = int.from_bytes(bytes([255, 255, 255, 0, 0, 0]) * pairs, "big")
+    mask_7f = int.from_bytes(bytes([127, 127, 127, 0, 0, 0]) * pairs, "big")
+    mask_01 = int.from_bytes(bytes([1, 1, 1, 0, 0, 0]) * pairs, "big")
+
+    def avg(a, b):
+        return ((a >> 1) & mask_7f) + ((b >> 1) & mask_7f) + ((a | b) & mask_01)
+
+    def h_avg(row_bytes):
+        x = int.from_bytes(row_bytes, "big")
+        return avg(x & mask_ff, (x << 24) & mask_ff)
+
+    out_rows = []
+    buf = canvas.buf
+    for y in range(canvas.h // 2):
+        top = h_avg(buf[(2 * y) * row_len:(2 * y + 1) * row_len])
+        bottom = h_avg(buf[(2 * y + 1) * row_len:(2 * y + 2) * row_len])
+        packed = avg(top, bottom).to_bytes(row_len, "big")
+        row = bytearray(pairs * 3)
+        for ch in range(3):
+            row[ch::3] = packed[ch::6]
+        out_rows.append(bytes(row))
+    return out_rows
+
+
+def write_png(path, width, height, rows):
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    raw = b"".join(b"\x00" + row for row in rows)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height,
+                                        8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+
+
 def main():
-    img = Image.new("RGB", (W, W), (255, 231, 196))
-    p = Pen(ImageDraw.Draw(img))
+    canvas = Canvas(W, W, (255, 231, 196))
+    p = Pen(canvas)
     kitchen(p)
     snacks_on_counter(p)
     ladder(p)
     dog(p)
     raccoon(p)
     foreground(p)
-    img = img.resize((1024, 1024), Image.LANCZOS)
-    out_dir = os.environ.get("ENTRY_OUTPUT_DIR", "/output")
+    rows = downsample(canvas)
+    out_dir = (os.environ.get("MAKEFUN_OUTPUT_DIR")
+               or os.environ.get("ENTRY_OUTPUT_DIR") or "/output")
     os.makedirs(out_dir, exist_ok=True)
-    img.save(os.path.join(out_dir, "entry.png"), optimize=True)
+    write_png(os.path.join(out_dir, "entry.png"), 1024, 1024, rows)
 
 
 if __name__ == "__main__":
